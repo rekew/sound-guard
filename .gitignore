@@ -3,3 +3,4 @@ venv/
 .discord_token.json
 __pycache__/
 sound-guard.log
+.sound-guard.lock

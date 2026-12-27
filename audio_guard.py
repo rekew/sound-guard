@@ -64,6 +64,7 @@ class AudioGuard:
         # для meter
         self.level_db = -120.0
         self.peak_db = -120.0
+        self.max_seen_db = -120.0
 
     def process(self, x: np.ndarray, now: float) -> np.ndarray:
         """x — новый блок (frames, ch). Возвращает блок для вывода (отстаёт на один)."""
@@ -77,6 +78,8 @@ class AudioGuard:
         self.level_db = amp_to_db(math.sqrt(window_ms))
         peak_next = float(np.max(np.abs(x))) if x.size else 0.0
         self.peak_db = amp_to_db(peak_next)
+        if self.peak_db > self.max_seen_db:
+            self.max_seen_db = self.peak_db
         self.peaks[self.energy_i - 1] = peak_next
         win_peak2 = float(self.peaks.max()) ** 2
 
@@ -121,6 +124,7 @@ class AudioGuard:
 
     def run(self):
         """Открывает аудиопоток. Использовать как контекстный менеджер: `with guard.run(): ...`"""
+        sd._terminate(); sd._initialize()   # перечитать устройства (в фоне могли подключить наушники)
         inp = find_device(C.INPUT_DEVICE, "input")
         out = find_device(C.OUTPUT_DEVICE, "output")
         if inp == out or "blackhole" in sd.query_devices(out)["name"].lower():
@@ -131,5 +135,6 @@ class AudioGuard:
         def cb(indata, outdata, frames, t, status):
             outdata[:] = self.process(indata.copy(), time.monotonic())
 
-        return sd.Stream(device=(inp, out), samplerate=self.sr, blocksize=self.block,
+        self.stream = sd.Stream(device=(inp, out), samplerate=self.sr, blocksize=self.block,
                          channels=2, dtype="float32", latency="low", callback=cb)
+        return self.stream
