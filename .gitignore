@@ -1,1 +1,5 @@
 venv/
+.env
+.discord_token.json
+__pycache__/
+sound-guard.log
