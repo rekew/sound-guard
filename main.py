@@ -3,8 +3,12 @@
     python main.py          — защита: лимитер + авто-мьют + уведомления
     python main.py meter    — только звук + индикатор уровня (подбор порогов, без Discord)
     python main.py unmute   — снять локальный мьют со всех в текущем голосовом канале
+    python main.py daemon   — фоновый режим: защита включается, пока запущен Discord
+                              (ставится в автозапуск через ./install.sh)
 """
 import asyncio
+import contextlib
+import fcntl
 import json
 import os
 import subprocess
@@ -21,6 +25,22 @@ from discord_ipc import DiscordIPC, RPCError
 ROOT = Path(__file__).parent
 TOKEN_FILE = ROOT / ".discord_token.json"
 SCOPES = ["rpc", "rpc.voice.read", "rpc.voice.write"]
+LOCK_FILE = ROOT / ".sound-guard.lock"
+_lock = None
+
+
+def single_instance():
+    """Две копии выводили бы звук дважды и мьютили наперегонки — не даём."""
+    global _lock
+    _lock = open(LOCK_FILE, "w")
+    try:
+        fcntl.flock(_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        sys.exit("Sound Guard уже запущен (возможно, в фоне). Остановить фон: ./uninstall.sh")
+
+
+def discord_running() -> bool:
+    return subprocess.run(["pgrep", "-x", "Discord"], capture_output=True).returncode == 0
 
 
 def load_env():
@@ -189,8 +209,16 @@ async def run_guard():
     guard = AudioGuard(on_alarm=lambda db, onset, loud_s: loop.call_soon_threadsafe(
         alarms.put_nowait, (db, onset, loud_s, time.monotonic())))
 
+    async def report_audio():
+        while guard.max_seen_db < -70:
+            await asyncio.sleep(1)
+            if not guard.stream.active:          # защита выключена — молча выходим
+                return
+        log(f"звук из Discord поступает ({guard.max_seen_db:.0f} dB)")
+
     with guard.run():
         log(f"звук: {guard.devices[0]} → {guard.devices[1]}; лимитер {C.LIMIT_CEILING_DB} dB")
+        asyncio.create_task(report_audio())
         while True:                                     # переподключение к Discord
             ipc = DiscordIPC(os.environ["DISCORD_CLIENT_ID"])
             try:
@@ -212,6 +240,26 @@ async def run_guard():
             while not alarms.empty():                   # без Discord просто глушим
                 alarms.get_nowait()
             await asyncio.sleep(5)
+
+
+async def run_daemon():
+    load_env()
+    log("фоновый режим: жду запуска Discord")
+    while True:
+        while not discord_running():
+            await asyncio.sleep(2)
+        log("Discord запущен — защита включена")
+        task = asyncio.create_task(run_guard())
+        while discord_running() and not task.done():
+            await asyncio.sleep(2)
+        task.cancel()
+        with contextlib.suppress(asyncio.CancelledError, Exception):
+            await task
+        if task.done() and not task.cancelled() and task.exception():
+            log(f"защита упала: {task.exception()!r} — перезапуск")
+        else:
+            log("Discord закрыт — защита выключена, жду следующего запуска")
+        await asyncio.sleep(2)
 
 
 async def run_unmute():
@@ -246,11 +294,15 @@ def run_meter():
 if __name__ == "__main__":
     mode = sys.argv[1] if len(sys.argv) > 1 else "guard"
     try:
-        if mode == "meter":
-            run_meter()
-        elif mode == "unmute":
+        if mode == "unmute":
             asyncio.run(run_unmute())
         else:
-            asyncio.run(run_guard())
+            single_instance()
+            if mode == "meter":
+                run_meter()
+            elif mode == "daemon":
+                asyncio.run(run_daemon())
+            else:
+                asyncio.run(run_guard())
     except KeyboardInterrupt:
         print()

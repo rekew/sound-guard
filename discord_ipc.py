@@ -8,9 +8,19 @@ import inspect
 import json
 import os
 import struct
+import subprocess
 import uuid
 
 OP_HANDSHAKE, OP_FRAME, OP_CLOSE, OP_PING, OP_PONG = range(5)
+
+
+def _darwin_tmp() -> str:
+    """У launchd-агентов TMPDIR может быть не задан, а сокет Discord лежит в /var/folders/…/T/."""
+    try:
+        return subprocess.run(["getconf", "DARWIN_USER_TEMP_DIR"], capture_output=True,
+                              text=True).stdout.strip() or "/tmp"
+    except OSError:
+        return "/tmp"
 
 
 class RPCError(Exception):
@@ -26,7 +36,7 @@ class DiscordIPC:
         self.closed = asyncio.Event()
 
     async def connect(self):
-        base = os.environ.get("XDG_RUNTIME_DIR") or os.environ.get("TMPDIR") or "/tmp"
+        base = os.environ.get("XDG_RUNTIME_DIR") or os.environ.get("TMPDIR") or _darwin_tmp()
         for i in range(10):
             try:
                 self.reader, self.writer = await asyncio.open_unix_connection(
